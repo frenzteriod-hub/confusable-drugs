@@ -3,22 +3,35 @@ import { includedReviewSeconds, summarizeReviewDurations } from "./review-timing
 import { buildInterimReviewStats } from "./interim-review.js";
 
 // Cap simultaneous reads. Page by ascending ID so new labels append after older rows.
-async function readPages(query) {
+async function readPages(query, knownCount) {
   const size = 1000;
-  const first = await query(true).range(0, size - 1);
-  if (first.error) throw first.error;
-  const rows = first.data.slice();
-  for (let offset = size; offset < first.count; offset += size * 3) {
-    const pages = [];
-    for (let from = offset; from < Math.min(offset + size * 3, first.count); from += size) {
-      pages.push(query(false).range(from, from + size - 1));
-    }
-    for (const page of await Promise.all(pages)) {
-      if (page.error) throw page.error;
-      rows.push(...page.data);
+  const pages = [];
+  if (knownCount == null) {
+    const first = await query(true).range(0, size - 1);
+    if (first.error) throw first.error;
+    pages.push(first.data);
+    knownCount = first.count;
+  }
+  // A slow page should not hold up unrelated reads. Keep output in ID order.
+  let next = pages.length;
+  const total = Math.ceil(knownCount / size);
+  let failed = false;
+  async function worker() {
+    while (!failed && next < total) {
+      const index = next++;
+      const from = index * size;
+      try {
+        const page = await query(false).range(from, from + size - 1);
+        if (page.error) throw page.error;
+        pages[index] = page.data;
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     }
   }
-  return rows;
+  await Promise.all(Array.from({ length: Math.min(3, total - next) }, worker));
+  return pages.flat();
 }
 
 const missing = new WeakMap();
@@ -75,7 +88,7 @@ export function createAdminReader(db, onProgress = () => {}) {
       let q = base(columns, count ? { count: "exact" } : {});
       if (after) q = q.gte("updated_at", after);
       return q.order("id");
-    });
+    }, after ? undefined : latest.count);
     let full = reconcile || !since || latest.count < byId.size;
     let next = new Map();
     if (!full) {

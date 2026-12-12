@@ -85,3 +85,43 @@ test("an authorization error never triggers a fallback data read", async () => {
   const error = { code: "42501", message: "Administrator access required" };
   await assert.rejects(createAdminReader({ rpc: async () => ({ error }) }), e => e === error);
 });
+
+test("full scans reuse the count and schedule new pages while an earlier page waits", async () => {
+  const db = portalDb(Array.from({ length: 4001 }, (_, i) => review(i + 1)));
+  const from = db.from.bind(db);
+  const starts = [];
+  let pending = 0, peak = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  db.from = table => {
+    const q = from(table);
+    const select = q.select.bind(q);
+    q.select = (columns, options) => {
+      if (table === "reviews" && columns.includes("review_duration_seconds")) {
+        assert.equal(options.count, undefined);
+        const range = q.range.bind(q);
+        q.range = async (start, end) => {
+          starts.push(start);
+          peak = Math.max(peak, ++pending);
+          if (start === 0) await gate;
+          const page = await range(start, end);
+          pending--;
+          return page;
+        };
+      }
+      return select(columns, options);
+    };
+    return q;
+  };
+  const result = createAdminReader(db)();
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  assert.equal((await result).completed, 4001);
+  assert.deepEqual(starts, [0, 1000, 2000, 3000, 4000]);
+  assert.equal(peak, 3);
+});
+
+test("empty expert queue skips review page reads", async () => {
+  const db = portalDb([]);
+  assert.equal((await createAdminReader(db)()).completed, 0);
+  assert.equal(db.calls.filter(q => q.columns.includes("review_duration_seconds")).length, 0);
+});
